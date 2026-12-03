@@ -34,7 +34,7 @@ func resolveDevice(ctx context.Context, browse browseFunc, opts resolveOptions) 
 
 	logger := logging.FromContext(ctx)
 
-	devices, err := browse(ctx, discovery.Options{Timeout: opts.Timeout})
+	devices, err := browse(ctx, discovery.Options{Timeout: opts.Timeout, ReturnEarly: true})
 	if err != nil {
 		if !errors.Is(err, discovery.ErrUnavailable) {
 			return types.Device{}, err

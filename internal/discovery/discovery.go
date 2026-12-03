@@ -25,11 +25,27 @@ const (
 	domain         = "local."
 
 	entriesBuffer = 8
+
+	// settleWindow is how long browse keeps collecting after the first
+	// device answers, so other devices nearby still reach the picker.
+	settleWindow = 500 * time.Millisecond
+
+	// requeryInterval bounds each zeroconf session. A new session sends a
+	// fresh query at once, sidestepping zeroconf's backoff (first re-query
+	// after 4s, then 1.5-2.5x longer, up to 60s), so a missed announcement
+	// is retried within this interval.
+	requeryInterval = 2 * time.Second
 )
+
+// zeroconfBrowse is the mDNS browse entry point, replaced in tests.
+var zeroconfBrowse = zeroconf.Browse //nolint:gochecknoglobals // test seam for the mDNS boundary
 
 // Options configures a browse operation.
 type Options struct {
 	Timeout time.Duration
+	// ReturnEarly stops settleWindow after the first device answers instead
+	// of waiting out Timeout. Suits a picker, not a full inventory.
+	ReturnEarly bool
 }
 
 // BrowsePairing browses _adb-tls-pairing._tcp, the service Android
@@ -45,10 +61,11 @@ func BrowseConnect(ctx context.Context, opts Options) ([]types.Device, error) {
 	return browse(ctx, serviceConnect, types.ServiceConnect, opts)
 }
 
-// browse runs zeroconf.Browse, which blocks until browseCtx is done (or a
-// hard failure, e.g. no usable multicast interface), closing the entries
-// channel itself right before returning. A collector goroutine drains
-// entries into devices and exits once that close happens.
+// browse runs browseRequery until browseCtx is done (or a hard failure,
+// e.g. no usable multicast interface); browseRequery closes entries right
+// before returning. A collector goroutine drains entries into devices and
+// exits once that close happens. With opts.ReturnEarly, the first device
+// starts settleWindow, after which browse returns.
 func browse(ctx context.Context, service string, svcType types.ServiceType, opts Options) ([]types.Device, error) {
 	browseCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
@@ -66,6 +83,8 @@ func browse(ctx context.Context, service string, svcType types.ServiceType, opts
 	go func() {
 		defer close(done)
 
+		var settle sync.Once
+
 		for entry := range entries {
 			device := fromServiceEntry(entry, svcType)
 			if device.Host == "" {
@@ -81,10 +100,14 @@ func browse(ctx context.Context, service string, svcType types.ServiceType, opts
 			}
 
 			mu.Unlock()
+
+			if opts.ReturnEarly {
+				settle.Do(func() { time.AfterFunc(settleWindow, cancel) })
+			}
 		}
 	}()
 
-	err := zeroconf.Browse(browseCtx, service, domain, entries)
+	err := browseRequery(browseCtx, service, entries)
 
 	<-done
 
@@ -104,4 +127,42 @@ func browse(ctx context.Context, service string, svcType types.ServiceType, opts
 	defer mu.Unlock()
 
 	return devices, nil
+}
+
+// browseRequery runs zeroconf browse sessions back to back, each at most
+// requeryInterval long, forwarding their entries to out until ctx is done.
+// It closes out before returning, like zeroconf.Browse.
+// ponytail: each session opens fresh multicast sockets; switch to
+// zeroconf's own client if this churn ever matters.
+func browseRequery(ctx context.Context, service string, out chan<- *zeroconf.ServiceEntry) error {
+	defer close(out)
+
+	for ctx.Err() == nil {
+		sessionCtx, cancel := context.WithTimeout(ctx, requeryInterval)
+		in := make(chan *zeroconf.ServiceEntry, entriesBuffer)
+		forwarded := make(chan struct{})
+
+		// Drain in until the session closes it, so Browse never blocks.
+		go func() {
+			defer close(forwarded)
+
+			for entry := range in {
+				select {
+				case out <- entry:
+				case <-ctx.Done():
+				}
+			}
+		}()
+
+		err := zeroconfBrowse(sessionCtx, service, domain, in)
+
+		cancel()
+		<-forwarded
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

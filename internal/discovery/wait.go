@@ -17,7 +17,8 @@ var ErrNotFound = errors.New("discovery: service instance not found")
 
 // WaitForPairingInstance browses _adb-tls-pairing._tcp until a device
 // advertises the given instance name (as happens after scanning a pairing
-// QR code), returning as soon as it appears.
+// QR code), returning as soon as it appears. It re-queries every
+// requeryInterval, so a missed announcement does not stall it.
 func WaitForPairingInstance(ctx context.Context, instance string, timeout time.Duration) (types.Device, error) {
 	browseCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -25,8 +26,8 @@ func WaitForPairingInstance(ctx context.Context, instance string, timeout time.D
 	entries := make(chan *zeroconf.ServiceEntry, entriesBuffer)
 	found := make(chan types.Device, 1)
 
-	// Browse closes entries when it returns, so this loop keeps draining
-	// until then and never leaves Browse blocked on a full channel.
+	// browseRequery closes entries when it returns, so this loop keeps draining
+	// until then and never leaves browseRequery blocked on a full channel.
 	go func() {
 		defer close(found)
 
@@ -49,7 +50,7 @@ func WaitForPairingInstance(ctx context.Context, instance string, timeout time.D
 		}
 	}()
 
-	err := zeroconf.Browse(browseCtx, servicePairing, domain, entries)
+	err := browseRequery(browseCtx, servicePairing, entries)
 
 	device, ok := <-found
 	if ok {
